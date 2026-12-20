@@ -1,4 +1,4 @@
-name: Build NOVA Windows Assistant
+name: NOVA Windows EXE Builder
 
 on:
   push:
@@ -11,42 +11,125 @@ permissions:
   contents: read
 
 jobs:
-  build-windows:
+  build:
     name: Build NOVA EXE
+
     runs-on: windows-latest
 
-    steps:
-      - name: Download source code
-        uses: actions/checkout@v4
+    timeout-minutes: 20
 
-      - name: Set up Rust
+    steps:
+      - name: Download repository
+        uses: actions/checkout@v6
+
+      - name: Display project structure
+        shell: pwsh
+        run: |
+          Write-Host "=============================="
+          Write-Host "NOVA PROJECT FILES"
+          Write-Host "=============================="
+
+          git ls-files
+
+      - name: Verify required files
+        shell: pwsh
+        run: |
+          $files = @(
+            "Cargo.toml",
+            "src/main.rs",
+            "src/speech.ps1"
+          )
+
+          $missing = $false
+
+          foreach ($file in $files) {
+            if (Test-Path -LiteralPath $file -PathType Leaf) {
+              Write-Host "[OK] $file" -ForegroundColor Green
+            }
+            else {
+              Write-Host "::error::Missing required file: $file"
+              $missing = $true
+            }
+          }
+
+          if ($missing) {
+            throw "Required project files are missing."
+          }
+
+          Write-Host "All required files found."
+
+      - name: Validate speech script syntax
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errors = $null
+
+          $path = (Resolve-Path "src/speech.ps1").Path
+
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            $path,
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+
+          if ($errors.Count -gt 0) {
+            foreach ($err in $errors) {
+              Write-Host "::error file=src/speech.ps1,line=$($err.Extent.StartLineNumber)::$($err.Message)"
+            }
+
+            throw "Speech script contains syntax errors."
+          }
+
+          Write-Host "Speech script syntax is valid."
+
+      - name: Install Rust
         shell: pwsh
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+
           rustc --version
           cargo --version
 
-      - name: Check Rust source
-        run: cargo check
-
-      - name: Build optimized Windows application
-        run: cargo build --release
-
-      - name: Prepare application
+      - name: Validate Cargo configuration
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist
-          Copy-Item target/release/nova.exe dist/NOVA.exe
+          cargo metadata --no-deps --format-version 1
+
+      - name: Check Rust code
+        shell: pwsh
+        run: |
+          cargo check --verbose
+
+      - name: Compile optimized Windows EXE
+        shell: pwsh
+        run: |
+          cargo build --release --verbose
+
+      - name: Prepare portable application
+        shell: pwsh
+        run: |
+          if (!(Test-Path "target/release/nova.exe")) {
+            throw "NOVA executable was not generated."
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          Copy-Item "target/release/nova.exe" "dist/NOVA.exe"
+
+          Write-Host "NOVA.exe created successfully."
 
       - name: Generate SHA256 checksum
         shell: pwsh
         run: |
-          $hash = Get-FileHash dist/NOVA.exe -Algorithm SHA256
-          $hash.Hash | Out-File dist/SHA256.txt
+          $hash = Get-FileHash "dist/NOVA.exe" -Algorithm SHA256
 
-      - name: Upload NOVA
-        uses: actions/upload-artifact@v4
+          $hash.Hash | Out-File "dist/SHA256.txt"
+
+          Write-Host "SHA256: $($hash.Hash)"
+
+      - name: Upload NOVA EXE
+        uses: actions/upload-artifact@v6
         with:
           name: NOVA-Windows-Portable
           path: dist/
