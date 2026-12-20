@@ -7,11 +7,29 @@ use std::process::{Child, Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 
+mod commands;
+
+#[cfg(feature = "whisper")]
+mod voice;
+
 // ====================================================
 // NOVA DESKTOP ASSISTANT
 // ====================================================
 
 const SPEECH_SCRIPT: &str = include_str!("speech.ps1");
+
+const TALK_SCRIPT: &str = r#"
+Add-Type -AssemblyName System.Speech
+$speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$speaker.Volume = 90
+$speaker.Rate = 1
+try { $speaker.Speak($env:NOVA_MESSAGE) }
+finally { $speaker.Dispose() }
+"#;
+
+/// Forces PowerShell to emit UTF-8 so the parent process can read it.
+const UTF8_OUTPUT: &str =
+    "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding -ArgumentList $false";
 
 struct Nova {
     home: PathBuf,
@@ -33,8 +51,7 @@ struct Listener {
 
 impl Listener {
     fn new() -> Result<Self, String> {
-        let mut child = powershell()
-            .args(["-NoProfile", "-NonInteractive", "-Command", SPEECH_SCRIPT])
+        let mut child = powershell_script(SPEECH_SCRIPT)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -107,6 +124,49 @@ impl Drop for Listener {
     }
 }
 
+/// A voice input engine. The built-in Windows engine is always available and
+/// needs no downloads; the optional Whisper engine is used when NOVA was
+/// compiled with `--features whisper` and its model files are present.
+enum Engine {
+    BuiltIn(Listener),
+
+    #[cfg(feature = "whisper")]
+    Whisper(voice::Listener),
+}
+
+impl Engine {
+    fn new() -> Result<Self, String> {
+        #[cfg(feature = "whisper")]
+        {
+            let prefer_system = env::var("NOVA_ENGINE")
+                .map(|value| value.eq_ignore_ascii_case("system"))
+                .unwrap_or(false);
+
+            if !prefer_system {
+                match voice::Listener::new() {
+                    Ok(listener) => return Ok(Self::Whisper(listener)),
+
+                    Err(reason) => {
+                        println!("Offline AI voice unavailable: {}", reason);
+                        println!("Using the built-in Windows speech engine.");
+                    }
+                }
+            }
+        }
+
+        Listener::new().map(Self::BuiltIn)
+    }
+
+    fn listen(&mut self) -> Result<Option<String>, String> {
+        match self {
+            Self::BuiltIn(listener) => listener.listen(),
+
+            #[cfg(feature = "whisper")]
+            Self::Whisper(listener) => listener.listen(),
+        }
+    }
+}
+
 // ====================================================
 // WINDOWS FUNCTIONS
 // ====================================================
@@ -128,12 +188,68 @@ fn powershell() -> Command {
     )
 }
 
-fn ps_output(script: &str) -> String {
-    let output = powershell()
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output();
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-    match output {
+    let mut output = String::with_capacity((input.len() + 2) / 3 * 4);
+
+    for chunk in input.chunks(3) {
+        let first = chunk[0] as u32;
+        let second = chunk.get(1).copied().unwrap_or(0) as u32;
+        let third = chunk.get(2).copied().unwrap_or(0) as u32;
+
+        let block = (first << 16) | (second << 8) | third;
+
+        output.push(TABLE[(block >> 18) as usize & 0x3F] as char);
+        output.push(TABLE[(block >> 12) as usize & 0x3F] as char);
+
+        output.push(if chunk.len() > 1 {
+            TABLE[(block >> 6) as usize & 0x3F] as char
+        } else {
+            '='
+        });
+
+        output.push(if chunk.len() > 2 {
+            TABLE[block as usize & 0x3F] as char
+        } else {
+            '='
+        });
+    }
+
+    output
+}
+
+/// Encodes a script the way `powershell.exe -EncodedCommand` expects it.
+///
+/// Passing scripts through `-Command` makes Windows rewrite every quote on
+/// the command line, which breaks multi-line scripts that contain " or '.
+/// The encoded form is handed over untouched.
+fn encode_script(script: &str) -> String {
+    let utf16: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+
+    base64_encode(&utf16)
+}
+
+fn powershell_script(script: &str) -> Command {
+    let mut command = powershell();
+
+    command
+        .arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-EncodedCommand")
+        .arg(encode_script(script));
+
+    command
+}
+
+fn ps_output(script: &str) -> String {
+    let script = format!("{}\n{}", UTF8_OUTPUT, script);
+
+    match powershell_script(&script).output() {
         Ok(result) if result.status.success() => {
             String::from_utf8_lossy(&result.stdout)
                 .trim()
@@ -145,21 +261,19 @@ fn ps_output(script: &str) -> String {
 }
 
 fn talk(text: &str) {
-    let script = r#"
-Add-Type -AssemblyName System.Speech
-$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
-$s.Volume = 90
-$s.Rate = 1
-$s.Speak($env:NOVA_MESSAGE)
-$s.Dispose()
-"#;
-
-    let _ = powershell()
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+    let _ = powershell_script(TALK_SCRIPT)
         .env("NOVA_MESSAGE", text)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+fn user_name() -> String {
+    env::var("USERNAME").unwrap_or_else(|_| "Siam".to_string())
+}
+
+fn greeting() -> String {
+    format!("Hello {}. How can I help you?", user_name())
 }
 
 fn respond(nova: &Nova, message: &str) {
@@ -366,17 +480,13 @@ fn open_url(url: &str) -> bool {
         return false;
     }
 
-    powershell()
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$ErrorActionPreference='Stop'; Start-Process -FilePath $env:NOVA_URL"
-        ])
-        .env("NOVA_URL", url)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    powershell_script(
+        "$ErrorActionPreference = 'Stop'\nStart-Process -FilePath $env:NOVA_URL"
+    )
+    .env("NOVA_URL", url)
+    .status()
+    .map(|s| s.success())
+    .unwrap_or(false)
 }
 
 fn url_encode(text: &str) -> String {
@@ -566,6 +676,11 @@ fn create_folder(nova: &Nova, name: &str) {
 
     let path = nova.current.join(name.trim());
 
+    if path.exists() {
+        respond(nova, "That folder already exists.");
+        return;
+    }
+
     match fs::create_dir(path) {
         Ok(_) => respond(nova, "Folder created successfully."),
         Err(e) => println!("Folder creation failed: {}", e),
@@ -599,7 +714,7 @@ fn list_files(nova: &Nova) {
     println!("\n{}", nova.current.display());
     println!("-----------------------------------");
 
-    let mut total = 0;
+    let mut entries: Vec<(bool, String)> = Vec::new();
 
     if let Ok(items) = fs::read_dir(&nova.current) {
         for item in items.flatten() {
@@ -609,21 +724,28 @@ fn list_files(nova: &Nova) {
                 continue;
             }
 
-            let kind = if path.is_dir() {
-                "FOLDER"
-            } else {
-                "FILE"
-            };
-
-            println!(
-                "[{}] {}",
-                kind,
-                item.file_name().to_string_lossy()
-            );
-
-            total += 1;
+            entries.push((
+                path.is_dir(),
+                item.file_name().to_string_lossy().to_string(),
+            ));
         }
     }
+
+    // Folders first, then files, each group sorted by name.
+    entries.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+    });
+
+    for (is_dir, name) in &entries {
+        println!(
+            "[{}] {}",
+            if *is_dir { "FOLDER" } else { "FILE" },
+            name
+        );
+    }
+
+    let total = entries.len();
 
     println!("-----------------------------------");
 
@@ -647,6 +769,11 @@ fn create_file(nova: &mut Nova, name: &str) {
     };
 
     let path = nova.current.join(filename);
+
+    if path.exists() {
+        respond(nova, "That file already exists. Use open file to work on it.");
+        return;
+    }
 
     match OpenOptions::new()
         .write(true)
@@ -685,19 +812,15 @@ fn append_text(nova: &Nova, text: &str) {
     #[cfg(windows)]
     {
         // Avoid writing through pre-existing hard-linked files.
-        let check = powershell()
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                r#"
-                $item = Get-Item -LiteralPath $env:NOVA_PATH -ErrorAction Stop
-                if ($item.LinkType) { exit 1 }
-                exit 0
-                "#,
-            ])
-            .env("NOVA_PATH", path)
-            .status();
+        let check = powershell_script(
+            r#"
+$item = Get-Item -LiteralPath $env:NOVA_PATH -ErrorAction Stop
+if ($item.LinkType) { exit 1 }
+exit 0
+"#,
+        )
+        .env("NOVA_PATH", path)
+        .status();
 
         if !matches!(check, Ok(status) if status.success()) {
             respond(nova, "Cannot safely edit this file.");
@@ -790,8 +913,7 @@ fn transfer(source: &Path, target: &Path, moving: bool) -> bool {
         "#
     };
 
-    powershell()
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+    powershell_script(script)
         .env("NOVA_SOURCE", source)
         .env("NOVA_TARGET", target)
         .status()
@@ -914,14 +1036,13 @@ Add-Type -AssemblyName Microsoft.VisualBasic
 
 [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(
     $env:NOVA_FILE,
-    [Microsoft.VisualBasic.FileIO.UIOption]::AllDialogs,
+    [Microsoft.VisualBasic.FileIO.UIOption]::DoNothing,
     [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin,
     [Microsoft.VisualBasic.FileIO.UICancelOption]::ThrowException
 )
 "#;
 
-    let result = powershell()
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+    let result = powershell_script(script)
         .env("NOVA_FILE", &path)
         .status();
 
@@ -992,6 +1113,26 @@ fn show_battery(nova: &Nova) {
     );
 
     respond(nova, &value);
+}
+
+// ====================================================
+// CONSOLE
+// ====================================================
+
+fn clear_screen() {
+    let cleared = Command::new(system_program("cmd.exe"))
+        .args(["/C", "cls"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+
+    if !cleared {
+        print!("\x1B[2J\x1B[1;1H");
+        let _ = io::stdout().flush();
+    }
 }
 
 // ====================================================
@@ -1095,8 +1236,117 @@ ASSISTANT
   clear screen
   exit
 
+TIPS
+  Speak or type naturally: "Hey Nova, open the folder notes".
+  Run NOVA.exe --check to test microphone, speech and voice support.
+  Run NOVA.exe --help to print this list without starting NOVA.
+
 ================================================
 "#
+    );
+}
+
+// ====================================================
+// DIAGNOSTICS
+// ====================================================
+
+/// Starts the speech worker on a background thread so a stuck audio driver can
+/// never hang `NOVA.exe --check`.
+fn probe_listener() -> Option<Result<(), String>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        let result = Listener::new().map(|listener| drop(listener));
+
+        let _ = sender.send(result);
+    });
+
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .ok()
+}
+
+fn diagnose() {
+    println!("NOVA {} diagnostics", env!("CARGO_PKG_VERSION"));
+    println!();
+
+    println!("Windows:      {}", cfg!(windows));
+    println!(
+        "PowerShell:   {}",
+        ps_output("$PSVersionTable.PSVersion.ToString()")
+    );
+
+    println!();
+    println!("Speech recognition engines:");
+
+    println!(
+        "{}",
+        ps_output(
+            r#"Add-Type -AssemblyName System.Speech
+$engines = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
+if ($engines.Count -eq 0) { "  none installed" }
+$engines | ForEach-Object { "  " + $_.Culture.Name + " - " + $_.Name }"#
+        )
+    );
+
+    println!();
+    println!("Text to speech voices:");
+
+    println!(
+        "{}",
+        ps_output(
+            r#"Add-Type -AssemblyName System.Speech
+$speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$voices = $speaker.GetInstalledVoices()
+if ($voices.Count -eq 0) { "  none installed" }
+$voices | ForEach-Object { "  " + $_.VoiceInfo.Name }
+$speaker.Dispose()"#
+        )
+    );
+
+    println!();
+    println!("Microphone:");
+
+    println!(
+        "{}",
+        ps_output(
+            r#"Add-Type -AssemblyName System.Speech
+try {
+    $engine = New-Object System.Speech.Recognition.SpeechRecognitionEngine
+    $engine.SetInputToDefaultAudioDevice()
+    "  default input device is available"
+    $engine.Dispose()
+} catch {
+    "  " + $_.Exception.Message
+}"#
+        )
+    );
+
+    println!();
+    println!("Voice engine:");
+
+    match probe_listener() {
+        Some(Ok(())) => {
+            println!("  speech worker answered; voice mode is available");
+        }
+
+        Some(Err(reason)) => {
+            println!("  voice mode unavailable: {}", reason);
+        }
+
+        None => {
+            println!("  speech worker did not answer within 20 seconds");
+        }
+    }
+
+    println!();
+    println!(
+        "Default mode: {}",
+        if cfg!(windows) {
+            "voice input via Windows Speech Recognition"
+        } else {
+            "keyboard only (NOVA needs Windows for voice and system control)"
+        }
     );
 }
 
@@ -1104,16 +1354,58 @@ ASSISTANT
 // COMMAND EXECUTION
 // ====================================================
 
+/// Returns the text that follows the word "write" in the spoken command,
+/// taken from the original (case preserved) input.
+fn write_payload<'a>(original: &'a str, normalized: &str) -> Option<&'a str> {
+    if normalized != "write" && !normalized.starts_with("write ") {
+        return None;
+    }
+
+    let lowered = original.to_ascii_lowercase();
+
+    let mut offset = 0;
+
+    while let Some(found) = lowered[offset..].find("write") {
+        let start = offset + found;
+        let end = start + "write".len();
+
+        let begins_word = start == 0
+            || !lowered.as_bytes()[start - 1].is_ascii_alphanumeric();
+
+        let ends_word = match lowered[end..].chars().next() {
+            None => true,
+            Some(character) => character.is_whitespace(),
+        };
+
+        if begins_word && ends_word {
+            return Some(original[end..].trim());
+        }
+
+        offset = end;
+    }
+
+    None
+}
+
 fn execute(nova: &mut Nova, original: &str) -> bool {
     let original = original.trim();
 
-    let normalized = original
-        .trim_end_matches(['.', '?', '!'])
-        .to_ascii_lowercase();
+    if original.is_empty() {
+        return true;
+    }
 
-    let cmd = normalized.trim();
+    // Normalisation expands spoken aliases ("turn it up", "show me my
+    // files", polite prefixes, ...) into the canonical command names.
+    let normalized = commands::normalize(original);
 
-    if cmd.is_empty() {
+    if normalized.is_empty() {
+        return true;
+    }
+
+    let cmd = normalized.as_str();
+
+    if let Some(text) = write_payload(original, cmd) {
+        append_text(nova, text);
         return true;
     }
 
@@ -1151,13 +1443,6 @@ fn execute(nova: &mut Nova, original: &str) -> bool {
     } else if let Some(name) = cmd.strip_prefix("read file ") {
         read_file(nova, name);
 
-    } else if cmd.starts_with("write ") {
-        let text = original.split_once(' ')
-            .map(|(_, text)| text)
-            .unwrap_or("");
-
-        append_text(nova, text);
-
     } else if let Some(name) = cmd.strip_prefix("copy file ") {
         set_clipboard(nova, name, false);
 
@@ -1192,7 +1477,7 @@ fn execute(nova: &mut Nova, original: &str) -> bool {
     } else {
         match cmd {
             "hello" | "hello nova" | "hi" => {
-                respond(nova, "Hello Siam. How can I help you?");
+                respond(nova, &greeting());
             }
 
             "help" | "show commands" => help(),
@@ -1311,12 +1596,11 @@ fn execute(nova: &mut Nova, original: &str) -> bool {
             }
 
             "clear screen" | "clear" => {
-                print!("\x1B[2J\x1B[1;1H");
-                let _ = io::stdout().flush();
+                clear_screen();
             }
 
             "goodbye" | "exit" | "close nova" => {
-                respond(nova, "Goodbye Siam.");
+                respond(nova, &format!("Goodbye {}.", user_name()));
                 return false;
             }
 
@@ -1335,12 +1619,32 @@ fn execute(nova: &mut Nova, original: &str) -> bool {
 // ====================================================
 
 fn main() {
+    match env::args().nth(1).as_deref() {
+        Some("--version") | Some("-V") => {
+            println!("NOVA {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+
+        Some("--help") | Some("-h") => {
+            help();
+            return;
+        }
+
+        Some("--check") | Some("-c") => {
+            diagnose();
+            return;
+        }
+
+        _ => {}
+    }
+
     if !cfg!(windows) {
-        println!("NOVA requires Windows.");
+        println!("NOVA requires Windows 10 or 11.");
+        println!("Run NOVA.exe --check on Windows to test the voice engine.");
         return;
     }
 
-    let user = match env::var_os("USERPROFILE") {
+    let profile = match env::var_os("USERPROFILE") {
         Some(path) => PathBuf::from(path),
 
         None => {
@@ -1349,7 +1653,7 @@ fn main() {
         }
     };
 
-    let home = user.join("NOVA Files");
+    let home = profile.join("NOVA Files");
 
     if is_link(&home) {
         println!("Invalid working folder.");
@@ -1370,7 +1674,7 @@ fn main() {
         speak_enabled: true,
     };
 
-    let mut listener: Option<Listener> = None;
+    let mut listener: Option<Engine> = None;
 
     println!(
         r#"
@@ -1383,7 +1687,7 @@ fn main() {
         N    N    OOO       V      A   A
 
               DESKTOP VOICE ASSISTANT
-                   VERSION 1.0
+                  VERSION {}
 
 =======================================================
 
@@ -1391,7 +1695,8 @@ fn main() {
                Powered by Rust
 
 =======================================================
-"#
+"#,
+        env!("CARGO_PKG_VERSION")
     );
 
     println!("Workspace: {}", nova.home.display());
@@ -1404,14 +1709,14 @@ fn main() {
 
     let mode = input("\nChoose mode: ").unwrap_or_default();
 
-    match mode.as_str() {
-        "1" => nova.voice_mode = true,
-        "3" => help(),
-        "0" => return,
+    match mode.trim().to_lowercase().as_str() {
+        "1" | "voice" => nova.voice_mode = true,
+        "3" | "help" => help(),
+        "0" | "exit" | "quit" => return,
         _ => {}
     }
 
-    respond(&nova, "Hello Siam. Nova is ready.");
+    respond(&nova, &format!("Hello {}. Nova is ready.", user_name()));
 
     let mut missed = 0;
 
@@ -1420,10 +1725,10 @@ fn main() {
             if listener.is_none() {
                 println!("\nInitializing speech engine...");
 
-                match Listener::new() {
+                match Engine::new() {
                     Ok(engine) => {
                         listener = Some(engine);
-                        println!("Microphone ready.");
+                        println!("Speech engine ready.");
                     }
 
                     Err(error) => {
@@ -1492,4 +1797,36 @@ fn main() {
     }
 
     println!("NOVA stopped.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{base64_encode, encode_script, write_payload};
+
+    #[test]
+    fn base64_matches_rfc4648() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn encoded_script_is_utf16le_base64() {
+        // "Hi" -> 48 00 69 00 -> "SABpAA=="
+        assert_eq!(encode_script("Hi"), "SABpAA==");
+    }
+
+    #[test]
+    fn write_payload_keeps_original_case() {
+        assert_eq!(
+            write_payload("Write Hello World", "write hello world"),
+            Some("Hello World")
+        );
+
+        assert_eq!(write_payload("please write ok", "write ok"), Some("ok"));
+        assert_eq!(write_payload("open notepad", "open notepad"), None);
+        assert_eq!(write_payload("overwrite me", "overwrite me"), None);
+    }
 }

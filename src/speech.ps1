@@ -4,11 +4,11 @@ $recognizer = $null
 
 try {
 
-    [Console]::OutputEncoding =
-        New-Object System.Text.UTF8Encoding($false)
+    $utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
 
-    [Console]::InputEncoding =
-        New-Object System.Text.UTF8Encoding($false)
+    [Console]::OutputEncoding = $utf8
+
+    [Console]::InputEncoding = $utf8
 
     Add-Type -AssemblyName System.Speech
 

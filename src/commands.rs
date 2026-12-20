@@ -239,3 +239,52 @@ pub fn normalize(input: &str) -> String {
 
     text
 }
+
+#[cfg(test)]
+mod tests {
+    use super::normalize;
+
+    #[test]
+    fn strips_wake_word_and_politeness() {
+        assert_eq!(
+            normalize("Hey Nova, what time is it?"),
+            "what time is it"
+        );
+
+        assert_eq!(
+            normalize("Could you please open the folder Documents"),
+            "open folder documents"
+        );
+    }
+
+    #[test]
+    fn expands_spoken_aliases() {
+        assert_eq!(normalize("Turn up the volume"), "volume up");
+        assert_eq!(normalize("make it louder"), "volume up");
+        assert_eq!(normalize("What's the time"), "time");
+        assert_eq!(normalize("lock my laptop"), "lock computer");
+        assert_eq!(normalize("show me my files"), "list files");
+    }
+
+    #[test]
+    fn rewrites_file_phrases() {
+        assert_eq!(
+            normalize("create a new folder called Projects"),
+            "create folder projects"
+        );
+
+        assert_eq!(normalize("read out file notes"), "read file notes");
+
+        assert_eq!(
+            normalize("search on youtube for lo-fi beats"),
+            "search youtube for lo-fi beats"
+        );
+    }
+
+    #[test]
+    fn keeps_plain_commands() {
+        assert_eq!(normalize("list files"), "list files");
+        assert_eq!(normalize("open notepad"), "open notepad");
+        assert_eq!(normalize("create file report"), "create file report");
+    }
+}
