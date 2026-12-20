@@ -1,6 +1,9 @@
 $ErrorActionPreference = "Stop"
 
+$recognizer = $null
+
 try {
+
     [Console]::OutputEncoding =
         New-Object System.Text.UTF8Encoding($false)
 
@@ -9,66 +12,104 @@ try {
 
     Add-Type -AssemblyName System.Speech
 
-    $recognizerInfo =
-        [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() |
+    $installedRecognizers =
+        [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
+
+    $englishRecognizer = $installedRecognizers |
         Where-Object {
             $_.Culture.Name -like "en-*"
         } |
         Select-Object -First 1
 
-    if ($null -eq $recognizerInfo) {
-        throw "English Windows speech recognition is not installed."
+    if ($null -eq $englishRecognizer) {
+        throw "English speech recognition engine is not installed."
     }
 
-    $recognizer =
-        [System.Speech.Recognition.SpeechRecognitionEngine]::new(
-            $recognizerInfo
-        )
+    $recognizer = [System.Speech.Recognition.SpeechRecognitionEngine]::new(
+        $englishRecognizer
+    )
 
     $recognizer.SetInputToDefaultAudioDevice()
 
-    $grammar =
+    $dictationGrammar =
         New-Object System.Speech.Recognition.DictationGrammar
 
-    $recognizer.LoadGrammar($grammar)
+    $recognizer.LoadGrammar($dictationGrammar)
+
+    $recognizer.InitialSilenceTimeout =
+        [TimeSpan]::FromSeconds(8)
+
+    $recognizer.EndSilenceTimeout =
+        [TimeSpan]::FromMilliseconds(700)
 
     [Console]::WriteLine("READY")
+
     [Console]::Out.Flush()
 
     while ($true) {
 
-        $command = [Console]::ReadLine()
+        $request = [Console]::ReadLine()
 
-        if ($null -eq $command -or $command -eq "QUIT") {
+        if ($null -eq $request) {
             break
         }
 
-        if ($command -eq "LISTEN") {
-
-            $result = $recognizer.Recognize(
-                [TimeSpan]::FromSeconds(10)
-            )
-
-            if ($null -eq $result) {
-                [Console]::WriteLine("NONE")
-            }
-            elseif ($result.Confidence -lt 0.65) {
-                [Console]::WriteLine("UNCLEAR")
-            }
-            else {
-                $text = $result.Text -replace "[\r\n]", " "
-                [Console]::WriteLine("TEXT:" + $text)
-            }
-
-            [Console]::Out.Flush()
+        if ($request -eq "QUIT") {
+            break
         }
+
+        if ($request -ne "LISTEN") {
+            continue
+        }
+
+        $result = $recognizer.Recognize(
+            [TimeSpan]::FromSeconds(10)
+        )
+
+        if ($null -eq $result) {
+
+            [Console]::WriteLine("NONE")
+
+        }
+        elseif ($result.Confidence -lt 0.65) {
+
+            [Console]::WriteLine("UNCLEAR")
+
+        }
+        else {
+
+            $recognizedText = $result.Text.Trim()
+
+            $recognizedText =
+                $recognizedText -replace "[\r\n]", " "
+
+            [Console]::WriteLine(
+                "TEXT:" + $recognizedText
+            )
+        }
+
+        [Console]::Out.Flush()
     }
 
-    $recognizer.Dispose()
 }
 catch {
-    $message = $_.Exception.Message -replace "[\r\n]", " "
 
-    [Console]::WriteLine("ERROR:" + $message)
+    $errorMessage = $_.Exception.Message
+
+    $errorMessage =
+        $errorMessage -replace "[\r\n]", " "
+
+    [Console]::WriteLine(
+        "ERROR:" + $errorMessage
+    )
+
     [Console]::Out.Flush()
+
+}
+finally {
+
+    if ($null -ne $recognizer) {
+        $recognizer.Dispose()
+    }
+
 }
