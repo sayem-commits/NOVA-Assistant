@@ -145,6 +145,18 @@ src/speech.ps1    embedded Windows speech recognition worker
 .github/workflows/build.yml   CI: check, test, build, smoke test, artifact
 ```
 
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| Windows says "Windows protected your PC" | The EXE is unsigned: *More info* → *Run anyway* |
+| `voice mode unavailable` / `ERROR: English speech recognition engine is not installed` | Settings → Time & Language → Speech → add English (United States) |
+| `voice mode unavailable: No audio device` | Connect/enable a microphone, then run `NOVA.exe --check` |
+| Voice mode keeps saying `No clear speech detected` | Speak right after `[LISTENING]`, 3 misses switch to keyboard mode |
+| Commands are recognised but do nothing | `help` lists exact names; run `NOVA.exe --check` to confirm the engine |
+| PowerShell window flashes on every answer | That is the speech bridge; a full rewrite would need the optional Whisper build |
+| Antivirus quarantines the EXE | Build it yourself with `cargo build --release` |
+
 ## Development
 
 ```powershell
