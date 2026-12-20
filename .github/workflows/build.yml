@@ -1,0 +1,54 @@
+name: Build NOVA Windows Assistant
+
+on:
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build NOVA EXE
+    runs-on: windows-latest
+
+    steps:
+      - name: Download source code
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Check Rust source
+        run: cargo check
+
+      - name: Build optimized Windows application
+        run: cargo build --release
+
+      - name: Prepare application
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist
+          Copy-Item target/release/nova.exe dist/NOVA.exe
+
+      - name: Generate SHA256 checksum
+        shell: pwsh
+        run: |
+          $hash = Get-FileHash dist/NOVA.exe -Algorithm SHA256
+          $hash.Hash | Out-File dist/SHA256.txt
+
+      - name: Upload NOVA
+        uses: actions/upload-artifact@v4
+        with:
+          name: NOVA-Windows-Portable
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
