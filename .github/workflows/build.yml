@@ -141,10 +141,16 @@ jobs:
             throw "Version command failed."
           }
 
-          & $exe --check
+          $diagnostics = & $exe --check
+
+          $diagnostics | Write-Host
 
           if ($LASTEXITCODE -ne 0) {
             throw "Diagnostics command failed."
+          }
+
+          if (-not ($diagnostics -match "PowerShell:\s+\d+\.\d+")) {
+            throw "PowerShell bridge is not working."
           }
 
       - name: Prepare portable application

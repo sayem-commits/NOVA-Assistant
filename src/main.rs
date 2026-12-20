@@ -1250,6 +1250,22 @@ TIPS
 // DIAGNOSTICS
 // ====================================================
 
+/// Starts the speech worker on a background thread so a stuck audio driver can
+/// never hang `NOVA.exe --check`.
+fn probe_listener() -> Option<Result<(), String>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        let result = Listener::new().map(|listener| drop(listener));
+
+        let _ = sender.send(result);
+    });
+
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .ok()
+}
+
 fn diagnose() {
     println!("NOVA {} diagnostics", env!("CARGO_PKG_VERSION"));
     println!();
@@ -1305,6 +1321,23 @@ try {
 }"#
         )
     );
+
+    println!();
+    println!("Voice engine:");
+
+    match probe_listener() {
+        Some(Ok(())) => {
+            println!("  speech worker answered; voice mode is available");
+        }
+
+        Some(Err(reason)) => {
+            println!("  voice mode unavailable: {}", reason);
+        }
+
+        None => {
+            println!("  speech worker did not answer within 20 seconds");
+        }
+    }
 
     println!();
     println!(
