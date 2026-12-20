@@ -1,0 +1,15 @@
+[package]
+name = "nova"
+version = "1.0.0"
+edition = "2021"
+description = "NOVA Windows Voice Desktop Assistant"
+authors = ["Siam"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
