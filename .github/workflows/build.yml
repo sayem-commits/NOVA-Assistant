@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - main
+      - "arena/**"
+
+  pull_request:
 
   workflow_dispatch:
 
@@ -37,6 +40,7 @@ jobs:
           $files = @(
             "Cargo.toml",
             "src/main.rs",
+            "src/commands.rs",
             "src/speech.ps1"
           )
 
@@ -99,20 +103,53 @@ jobs:
       - name: Check Rust code
         shell: pwsh
         run: |
-          cargo check --verbose
+          cargo check --all-targets --verbose
+
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          cargo test --verbose
+
+      - name: Check optional Whisper engine
+        shell: pwsh
+        run: |
+          cargo check --features whisper --verbose
 
       - name: Compile optimized Windows EXE
         shell: pwsh
         run: |
           cargo build --release --verbose
 
-      - name: Prepare portable application
+      - name: Smoke test NOVA executable
         shell: pwsh
         run: |
-          if (!(Test-Path "target/release/nova.exe")) {
+          $exe = "target/release/nova.exe"
+
+          if (!(Test-Path -LiteralPath $exe)) {
             throw "NOVA executable was not generated."
           }
 
+          $version = & $exe --version
+
+          Write-Host "Version: $version"
+
+          if ($version -notmatch "^NOVA\s+\d") {
+            throw "Unexpected version output: $version"
+          }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Version command failed."
+          }
+
+          & $exe --check
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Diagnostics command failed."
+          }
+
+      - name: Prepare portable application
+        shell: pwsh
+        run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
 
           Copy-Item "target/release/nova.exe" "dist/NOVA.exe"

@@ -2,13 +2,24 @@
 name = "nova"
 version = "2.0.0"
 edition = "2021"
+rust-version = "1.70"
 description = "NOVA AI Voice Desktop Assistant"
 authors = ["Siam"]
+readme = "README.md"
 
+# The default build is completely dependency free: voice input and speech
+# output use the speech engine that already ships with Windows.
 [dependencies]
-cpal = "0.15.3"
-hound = "3.5.1"
-tempfile = "3"
+cpal = { version = "=0.15.3", optional = true }
+hound = { version = "=3.5.1", optional = true }
+tempfile = { version = "3", optional = true }
+
+[features]
+default = []
+
+# Optional offline Whisper transcription. Needs whisper-cli.exe and
+# ggml-base.en.bin next to NOVA.exe. See README.md.
+whisper = ["dep:cpal", "dep:hound", "dep:tempfile"]
 
 [profile.release]
 opt-level = 3
